@@ -10,6 +10,7 @@
 仅使用 Python 标准库，双击运行或 `python 电子课本下载器.py`。
 """
 
+import ctypes
 import io
 import json
 import os
@@ -33,7 +34,7 @@ import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 APP_TITLE = "国家中小学智慧教育平台 · 电子课本下载器"
-VERSION = "1.4.4"
+VERSION = "1.4.5"
 # 自动更新源：GitHub 仓库（"owner/repo"）。留空则默认不检查更新；
 # 也可在程序目录放置 update_config.json 覆盖：{"repo": "owner/repo", "check": true}
 GITHUB_REPO = "NFwenyin/keben-downloader"
@@ -144,32 +145,50 @@ def is_newer(remote, local):
     return parse_version(remote) > parse_version(local)
 
 
+def fetch_release_api(repo, retries=2):
+    """调用官方 API 获取最新 Release，返回 dict；失败（含限流）抛异常。"""
+    url = f"https://api.github.com/repos/{repo}/releases/latest"
+    last_error = None
+    for attempt in range(retries):
+        try:
+            with http_get_raw(url, timeout=15) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            if attempt < retries - 1:
+                time.sleep(1)
+    raise last_error
+
+
 def check_latest_release(repo):
     """查询 GitHub 最新 release，返回 (tag_name, exe下载地址, 更新说明)。
 
-    优先走网页跳转（无 API 调用次数限制）：/releases/latest 会 302 到
-    /releases/tag/<tag>，据此拿到版本号；下载地址用固定别名
-    /releases/latest/download/<资产名>，永远指向最新一次发布。
-    网页跳转失败时才退回 GitHub API。
+    优先走官方 API：一次拿到标签、更新说明和资产直链地址；
+    匿名访问限额 60 次/小时，被限流或网络异常时退回网页 302 跳转，
+    再用 /releases/latest/download/<资产名> 固定别名下载。
+    两种方式都失败则抛异常，由调用方静默处理。
     """
+    try:
+        data = fetch_release_api(repo)
+        tag = data.get("tag_name") or ""
+        notes = data.get("body") or ""
+        exe_url = ""
+        for a in data.get("assets") or []:
+            if (a.get("name") or "").lower().endswith(".exe"):
+                exe_url = a.get("browser_download_url") or ""
+                break
+        if tag and exe_url:
+            # 带随机参数，避开 CDN 缓存拿到上一版的文件
+            return tag, f"{exe_url}?cb={int(time.time())}", notes
+    except Exception:  # noqa: BLE001
+        pass
+
     tag = latest_tag_via_redirect(repo)
     if tag:
-        # 同样带随机参数，避开 CDN 缓存拿到上一版的文件
         url = (f"https://github.com/{repo}/releases/latest/download/"
                f"{ASSET_NAME}?cb={int(time.time())}")
         return tag, url, ""
-    # 退路：官方 API（匿名每小时 60 次，可能限流）
-    url = f"https://api.github.com/repos/{repo}/releases/latest"
-    with http_get_raw(url) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    tag = data.get("tag_name") or ""
-    notes = data.get("body") or ""
-    exe_url = ""
-    for a in data.get("assets") or []:
-        if (a.get("name") or "").lower().endswith(".exe"):
-            exe_url = a.get("browser_download_url") or ""
-            break
-    return tag, exe_url, notes
+    raise RuntimeError("无法获取最新版本信息（API 与网页跳转均失败）")
 
 
 def latest_tag_via_redirect(repo):
@@ -646,6 +665,22 @@ class App:
         self._load_catalog()
         self._check_updates()
         self.root.after(100, self._drain_events)
+        self.root.after(400, self._show_updated_notice)
+
+    def _show_updated_notice(self):
+        """更新替换完成后，由新版在启动时提示一次。"""
+        marker = Path(tempfile.gettempdir()) / UPDATE_DONE_MARK
+        try:
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            marker.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            return
+        # 超过 10 分钟的旧标记不提示（例如上次替换后用户一直没启动）
+        if time.time() - float(data.get("time") or 0) > 600:
+            return
+        messagebox.showinfo(
+            "更新完成",
+            f"已更新到 v{data.get('version') or VERSION}，本次启动即生效。")
 
     def _set_window_icon(self):
         """设置窗口/任务栏图标；打包后从临时解包目录读取，源码运行时读同目录。"""
@@ -1298,27 +1333,38 @@ class App:
     def _download_update_worker(self, tag, exe_url):
         # 下载到系统临时目录：程序目录可能是只读的（如 Program Files）
         tmp_path = Path(tempfile.gettempdir()) / f"keben_update_{int(time.time())}.exe"
-        try:
-            with http_get_raw(exe_url, timeout=300) as resp:
-                total = int(resp.headers.get("Content-Length") or 0)
-                done = 0
-                with open(tmp_path, "wb") as f:
-                    while True:
-                        chunk = resp.read(CHUNK)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                        done += len(chunk)
-                        self.events.put(("update_progress", done, total))
-            if total and done != total:
-                raise RuntimeError(f"下载不完整（{done}/{total} 字节）")
-            self.events.put(("update_done", tag, str(tmp_path)))
-        except Exception as exc:  # noqa: BLE001
+        last_error = None
+        for attempt in range(3):
+            url = exe_url if attempt == 0 else (
+                exe_url + ("&" if "?" in exe_url else "?") + f"r={attempt}")
             try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            self.events.put(("update_failed", str(exc)))
+                with http_get_raw(url, timeout=300) as resp:
+                    total = int(resp.headers.get("Content-Length") or 0)
+                    done = 0
+                    with open(tmp_path, "wb") as f:
+                        while True:
+                            chunk = resp.read(CHUNK)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            done += len(chunk)
+                            self.events.put(("update_progress", done, total))
+                if total and done != total:
+                    raise RuntimeError(f"下载不完整（{done}/{total} 字节）")
+                if tmp_path.stat().st_size < 1048576:
+                    raise RuntimeError("下载文件异常（体积过小）")
+                self.events.put(("update_done", tag, str(tmp_path)))
+                return
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if attempt < 2:
+                    self.events.put(("status", f"下载中断，2 秒后重试（{attempt + 2}/3）…"))
+                    time.sleep(2)
+        self.events.put(("update_failed", str(last_error)))
 
     def _apply_update(self, tag, tmp_path):
         exe_path = Path(sys.executable).resolve()
@@ -1327,6 +1373,23 @@ class App:
                 "更新已下载",
                 f"新版本 {tag} 已下载到：\n{tmp_path}\n\n当前为源码运行环境，请手动替换。",
             )
+            return
+        # 程序目录不可写（如装在 Program Files）时需要管理员权限
+        if not dir_writable(exe_path.parent):
+            if not messagebox.askyesno(
+                    "需要管理员权限",
+                    f"程序所在目录没有写入权限：\n{exe_path.parent}\n\n是否以管理员身份完成更新？"):
+                messagebox.showinfo("已取消", "更新已取消，下次启动会重新提示。")
+                return
+            rc = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", str(tmp_path), f'--apply-update "{exe_path}"', None, 1)
+            if rc <= 32:
+                messagebox.showerror(
+                    "更新失败",
+                    "申请管理员权限失败。\n请右键程序选择“以管理员身份运行”后重试，"
+                    "或把程序放到有写权限的目录。")
+                return
+            self.root.destroy()
             return
         # 用“新版程序自己”做更新器：等旧进程退出后覆盖文件，再启动。
         # 不走 cmd 批处理，避免中文路径在批处理里的编码问题。
@@ -1441,6 +1504,20 @@ class App:
         self.root.after(100, self._drain_events)
 
 
+UPDATE_DONE_MARK = "keben_update_done.json"
+
+
+def dir_writable(path):
+    """检测目录是否可写（用于判断更新是否需要管理员权限）。"""
+    probe = Path(path) / f".write_test_{os.getpid()}"
+    try:
+        probe.write_bytes(b"0")
+        probe.unlink()
+        return True
+    except OSError:
+        return False
+
+
 def replace_self_and_restart(target):
     """以“新版本自己”的身份覆盖旧程序并重启。
 
@@ -1463,6 +1540,13 @@ def replace_self_and_restart(target):
         except OSError:
             pass
         time.sleep(0.5)
+    if replaced:
+        # 留给新版启动时提示一次“更新完成”
+        try:
+            (Path(tempfile.gettempdir()) / UPDATE_DONE_MARK).write_text(
+                json.dumps({"version": VERSION, "time": time.time()}), encoding="utf-8")
+        except OSError:
+            pass
     # 替换成功则启动新程序；失败则启动原程序，保证用户仍有可用程序
     subprocess.Popen([str(target if replaced else me)])
 

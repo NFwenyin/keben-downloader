@@ -15,8 +15,10 @@ import json
 import os
 import queue
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -31,7 +33,7 @@ import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 APP_TITLE = "国家中小学智慧教育平台 · 电子课本下载器"
-VERSION = "1.4.3"
+VERSION = "1.4.4"
 # 自动更新源：GitHub 仓库（"owner/repo"）。留空则默认不检查更新；
 # 也可在程序目录放置 update_config.json 覆盖：{"repo": "owner/repo", "check": true}
 GITHUB_REPO = "NFwenyin/keben-downloader"
@@ -1294,7 +1296,8 @@ class App:
                          args=(tag, exe_url), daemon=True).start()
 
     def _download_update_worker(self, tag, exe_url):
-        tmp_path = app_root() / "电子课本下载器.exe.new"
+        # 下载到系统临时目录：程序目录可能是只读的（如 Program Files）
+        tmp_path = Path(tempfile.gettempdir()) / f"keben_update_{int(time.time())}.exe"
         try:
             with http_get_raw(exe_url, timeout=300) as resp:
                 total = int(resp.headers.get("Content-Length") or 0)
@@ -1307,8 +1310,14 @@ class App:
                         f.write(chunk)
                         done += len(chunk)
                         self.events.put(("update_progress", done, total))
+            if total and done != total:
+                raise RuntimeError(f"下载不完整（{done}/{total} 字节）")
             self.events.put(("update_done", tag, str(tmp_path)))
         except Exception as exc:  # noqa: BLE001
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             self.events.put(("update_failed", str(exc)))
 
     def _apply_update(self, tag, tmp_path):
@@ -1319,22 +1328,9 @@ class App:
                 f"新版本 {tag} 已下载到：\n{tmp_path}\n\n当前为源码运行环境，请手动替换。",
             )
             return
-        bat = exe_path.with_name("_update.bat")
-        bat.write_text(
-            "@echo off\r\n"
-            "chcp 65001 >nul\r\n"
-            ":wait\r\n"
-            f'tasklist /FI "IMAGENAME eq {exe_path.name}" | find /i "{exe_path.name}" >nul\r\n'
-            "if not errorlevel 1 (\r\n"
-            "  timeout /t 1 /nobreak >nul\r\n"
-            "  goto wait\r\n"
-            ")\r\n"
-            f'move /y "{tmp_path}" "{exe_path}"\r\n'
-            f'start "" "{exe_path}"\r\n'
-            'del "%~f0"\r\n',
-            encoding="gbk",
-        )
-        subprocess.Popen(["cmd", "/c", str(bat)], shell=False)
+        # 用“新版程序自己”做更新器：等旧进程退出后覆盖文件，再启动。
+        # 不走 cmd 批处理，避免中文路径在批处理里的编码问题。
+        subprocess.Popen([str(tmp_path), "--apply-update", str(exe_path)], close_fds=True)
         self.root.destroy()
 
     def _drain_events(self):
@@ -1445,7 +1441,40 @@ class App:
         self.root.after(100, self._drain_events)
 
 
+def replace_self_and_restart(target):
+    """以“新版本自己”的身份覆盖旧程序并重启。
+
+    旧进程退出前目标文件被系统锁定，写入会失败，因此按 0.5 秒间隔重试，
+    最多等待 60 秒。整个替换由 Python 完成，不经过 cmd 批处理，
+    避免中文路径在批处理中被错误解码（旧版本更新失败的根本原因）。
+    """
+    me = Path(sys.executable).resolve()
+    target = Path(target)
+    if me == target:
+        return
+    size = me.stat().st_size
+    replaced = False
+    for _ in range(120):
+        try:
+            shutil.copy2(str(me), str(target))
+            if target.stat().st_size == size:
+                replaced = True
+                break
+        except OSError:
+            pass
+        time.sleep(0.5)
+    # 替换成功则启动新程序；失败则启动原程序，保证用户仍有可用程序
+    subprocess.Popen([str(target if replaced else me)])
+
+
 def main():
+    argv = sys.argv[1:]
+    if "--apply-update" in argv:
+        i = argv.index("--apply-update")
+        target = argv[i + 1] if len(argv) > i + 1 else ""
+        if target:
+            replace_self_and_restart(target)
+            return
     root = tk.Tk()
     App(root)
     root.mainloop()

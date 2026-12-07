@@ -31,7 +31,7 @@ import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 APP_TITLE = "国家中小学智慧教育平台 · 电子课本下载器"
-VERSION = "1.4.2"
+VERSION = "1.4.3"
 # 自动更新源：GitHub 仓库（"owner/repo"）。留空则默认不检查更新；
 # 也可在程序目录放置 update_config.json 覆盖：{"repo": "owner/repo", "check": true}
 GITHUB_REPO = "NFwenyin/keben-downloader"
@@ -45,17 +45,21 @@ def app_root() -> Path:
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
 TAG_URL = "https://s-file-2.ykt.cbern.com.cn/zxx/ndrs/tags/tch_material_tag.json"
-# 目录分片：平台把整份目录拆成 part_100.json、part_101.json … 存放。
-# 分片数量会随平台更新增加，所以启动时先并发取已知的 3 个，再顺序向后探测，
-# 遇到第一个 404 即停止，避免平台新增分片后漏掉新课本。
+# 目录分片：平台把整份目录拆成 part_100.json、part_101.json … 存放（s-file-1/2/3 三个镜像同源）。
+# 分片数量会随平台更新增加，所以启动时先并发取已知的 3 个，再向后批量探测：
+# 按批向后取，连续缺失达到上限才停止，这样即使中间某个分片暂时缺失也不会截断；
+# 单个主机网络异常时自动切换到其它镜像。
+CATALOG_HOSTS = ("s-file-2", "s-file-1", "s-file-3")
 CATALOG_PART_BASE = 100
 CATALOG_KNOWN_PARTS = 3   # 已知必定存在的分片数量（并发拉取）
+CATALOG_PROBE_BATCH = 3   # 每次向后探测的分片数
+CATALOG_MAX_MISS = 3      # 连续缺失多少个分片才判定“没有更多”
 CATALOG_MAX_PARTS = 60    # 探测上限，防止接口异常时无限请求
 DETAIL_URL = "https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/resources/tch_material/details/{id}.json"
 
 
-def catalog_url(index):
-    return (f"https://s-file-2.ykt.cbern.com.cn/zxx/ndrs/resources/"
+def catalog_url(index, host="s-file-2"):
+    return (f"https://{host}.ykt.cbern.com.cn/zxx/ndrs/resources/"
             f"tch_material/part_{index}.json")
 
 HEADERS = {
@@ -288,20 +292,26 @@ def derive_year_term(update_time, cc):
 
 
 def fetch_catalog_part(index, retries=3):
-    """拉取单个目录分片；分片不存在时返回 None。
+    """拉取单个目录分片；分片不存在返回 None，网络异常时在镜像间切换。
 
-    平台对不存在的分片返回 403（而不是 404），两者都视为“没有更多分片”。
+    平台对不存在的分片返回 403（对象存储 AccessDenied），不是 404，
+    两者都视为“该分片不存在”；三个镜像同源，故 403 不再换主机重试。
     """
-    try:
-        return fetch_json(catalog_url(index), retries=retries)
-    except urllib.error.HTTPError as exc:
-        if exc.code in (403, 404):
-            return None
-        raise
+    last_error = None
+    for host in CATALOG_HOSTS:
+        try:
+            return fetch_json(catalog_url(index, host), retries=retries)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (403, 404):
+                return None
+            last_error = exc
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+    raise last_error
 
 
 def load_catalog_shards():
-    """拉取全部目录分片：先并发取已知分片，再顺序探测后续新增分片。"""
+    """拉取全部目录分片：先并发取已知分片，再向后批量探测新增分片。"""
     results = []
     with ThreadPoolExecutor(max_workers=CATALOG_KNOWN_PARTS) as pool:
         futures = [pool.submit(fetch_catalog_part, CATALOG_PART_BASE + i)
@@ -309,13 +319,23 @@ def load_catalog_shards():
         for future in futures:
             results.append(future.result())
 
-    # 已知分片之后还有新分片则继续取，直到遇到 403/404（只试 1 次，避免无谓等待）
-    for index in range(CATALOG_PART_BASE + CATALOG_KNOWN_PARTS,
-                       CATALOG_PART_BASE + CATALOG_MAX_PARTS):
-        part = fetch_catalog_part(index, retries=1)
-        if part is None:
-            break
-        results.append(part)
+    # 向后按批探测：连续 CATALOG_MAX_MISS 个分片缺失才停止，
+    # 这样平台即使中间少了一个分片，也不会把后面的分片一起截断。
+    limit = CATALOG_PART_BASE + CATALOG_MAX_PARTS
+    index = CATALOG_PART_BASE + CATALOG_KNOWN_PARTS
+    misses = 0
+    while index < limit and misses < CATALOG_MAX_MISS:
+        batch = list(range(index, min(index + CATALOG_PROBE_BATCH, limit)))
+        with ThreadPoolExecutor(max_workers=len(batch)) as pool:
+            parts = list(pool.map(lambda i: fetch_catalog_part(i, retries=1), batch))
+        for part in parts:
+            if part is None:
+                misses += 1
+            else:
+                misses = 0
+                results.append(part)
+        index += len(batch)
+
     results = [part for part in results if part is not None]
     if not results:
         raise RuntimeError("目录分片全部获取失败（可能是平台接口调整或网络异常）")

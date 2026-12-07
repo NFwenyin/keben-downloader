@@ -31,7 +31,7 @@ import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 APP_TITLE = "国家中小学智慧教育平台 · 电子课本下载器"
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 # 自动更新源：GitHub 仓库（"owner/repo"）。留空则默认不检查更新；
 # 也可在程序目录放置 update_config.json 覆盖：{"repo": "owner/repo", "check": true}
 GITHUB_REPO = "NFwenyin/keben-downloader"
@@ -45,11 +45,18 @@ def app_root() -> Path:
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent
 TAG_URL = "https://s-file-2.ykt.cbern.com.cn/zxx/ndrs/tags/tch_material_tag.json"
-CATALOG_URLS = [
-    f"https://s-file-2.ykt.cbern.com.cn/zxx/ndrs/resources/tch_material/part_{i}.json"
-    for i in (100, 101, 102)
-]
+# 目录分片：平台把整份目录拆成 part_100.json、part_101.json … 存放。
+# 分片数量会随平台更新增加，所以启动时先并发取已知的 3 个，再顺序向后探测，
+# 遇到第一个 404 即停止，避免平台新增分片后漏掉新课本。
+CATALOG_PART_BASE = 100
+CATALOG_KNOWN_PARTS = 3   # 已知必定存在的分片数量（并发拉取）
+CATALOG_MAX_PARTS = 60    # 探测上限，防止接口异常时无限请求
 DETAIL_URL = "https://s-file-1.ykt.cbern.com.cn/zxx/ndrv2/resources/tch_material/details/{id}.json"
+
+
+def catalog_url(index):
+    return (f"https://s-file-2.ykt.cbern.com.cn/zxx/ndrs/resources/"
+            f"tch_material/part_{index}.json")
 
 HEADERS = {
     "Authorization": "Bearer 0",
@@ -280,11 +287,45 @@ def derive_year_term(update_time, cc):
     return f"{year}{term}"
 
 
+def fetch_catalog_part(index, retries=3):
+    """拉取单个目录分片；分片不存在时返回 None。
+
+    平台对不存在的分片返回 403（而不是 404），两者都视为“没有更多分片”。
+    """
+    try:
+        return fetch_json(catalog_url(index), retries=retries)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 404):
+            return None
+        raise
+
+
+def load_catalog_shards():
+    """拉取全部目录分片：先并发取已知分片，再顺序探测后续新增分片。"""
+    results = []
+    with ThreadPoolExecutor(max_workers=CATALOG_KNOWN_PARTS) as pool:
+        futures = [pool.submit(fetch_catalog_part, CATALOG_PART_BASE + i)
+                   for i in range(CATALOG_KNOWN_PARTS)]
+        for future in futures:
+            results.append(future.result())
+
+    # 已知分片之后还有新分片则继续取，直到遇到 403/404（只试 1 次，避免无谓等待）
+    for index in range(CATALOG_PART_BASE + CATALOG_KNOWN_PARTS,
+                       CATALOG_PART_BASE + CATALOG_MAX_PARTS):
+        part = fetch_catalog_part(index, retries=1)
+        if part is None:
+            break
+        results.append(part)
+    results = [part for part in results if part is not None]
+    if not results:
+        raise RuntimeError("目录分片全部获取失败（可能是平台接口调整或网络异常）")
+    return results
+
+
 def load_catalog(tags):
     """并发拉取目录分片，合并去重。"""
     books = {}
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        results = list(pool.map(fetch_json, CATALOG_URLS))
+    results = load_catalog_shards()
     for items in results:
         if not isinstance(items, list):
             continue

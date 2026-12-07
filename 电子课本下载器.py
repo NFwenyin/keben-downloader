@@ -34,7 +34,7 @@ import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 APP_TITLE = "国家中小学智慧教育平台 · 电子课本下载器"
-VERSION = "1.4.5"
+VERSION = "1.4.6"
 # 自动更新源：GitHub 仓库（"owner/repo"）。留空则默认不检查更新；
 # 也可在程序目录放置 update_config.json 覆盖：{"repo": "owner/repo", "check": true}
 GITHUB_REPO = "NFwenyin/keben-downloader"
@@ -527,6 +527,7 @@ def resolve_pdf_url(book_id):
 def download_pdf(urls, dest, progress_cb, cancel_event):
     """依次尝试候选地址下载，成功返回文件大小。"""
     last_error = None
+    missing = 0
     for url in urls:
         if cancel_event.is_set():
             raise RuntimeError("已取消")
@@ -552,7 +553,12 @@ def download_pdf(urls, dest, progress_cb, cancel_event):
                 return done
         except Exception as exc:  # noqa: BLE001
             last_error = exc
+            # 400/403/404 表示该地址确实没有文件（平台未上传或已下架）
+            if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 403, 404):
+                missing += 1
             Path(dest).unlink(missing_ok=True)
+    if urls and missing == len(urls):
+        raise RuntimeError("平台未提供可下载文件（该资源可能尚未发布或已下架）")
     raise RuntimeError(f"下载失败：{last_error}")
 
 

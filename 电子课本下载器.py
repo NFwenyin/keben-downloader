@@ -34,7 +34,7 @@ import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 APP_TITLE = "国家中小学智慧教育平台 · 电子课本下载器"
-VERSION = "1.4.6"
+VERSION = "1.4.8"
 # 自动更新源：GitHub 仓库（"owner/repo"）。留空则默认不检查更新；
 # 也可在程序目录放置 update_config.json 覆盖：{"repo": "owner/repo", "check": true}
 GITHUB_REPO = "NFwenyin/keben-downloader"
@@ -145,14 +145,17 @@ def is_newer(remote, local):
     return parse_version(remote) > parse_version(local)
 
 
-def fetch_release_api(repo, retries=2):
+def fetch_release_api(repo, retries=1):
     """调用官方 API 获取最新 Release，返回 dict；失败（含限流）抛异常。"""
     url = f"https://api.github.com/repos/{repo}/releases/latest"
     last_error = None
     for attempt in range(retries):
         try:
-            with http_get_raw(url, timeout=15) as resp:
+            with http_get_raw(url, timeout=8) as resp:
                 return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            # 限流(403)/404 等直接交给后备方案，重试没有意义
+            raise exc
         except Exception as exc:  # noqa: BLE001
             last_error = exc
             if attempt < retries - 1:
@@ -160,13 +163,47 @@ def fetch_release_api(repo, retries=2):
     raise last_error
 
 
+def latest_tag_via_download(repo):
+    """从下载地址的 302 跳转里解析 tag，比 releases/latest 页面快很多。
+
+    /releases/latest/download/<资产> 会 302 到
+    /releases/download/<tag>/<资产>，据此拿到版本号。
+    """
+    url = (f"https://github.com/{repo}/releases/latest/download/"
+           f"{ASSET_NAME}?cb={int(time.time())}")
+    location = _no_redirect_location(url, timeout=25)
+    m = re.search(r"/releases/download/([^/?#]+)/", location or "")
+    return m.group(1) if m else ""
+
+
+def _no_redirect_location(url, timeout=25):
+    """请求 URL 但不跟随跳转，返回 Location 头（失败返回空串）。"""
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(NoRedirect)
+    req = urllib.request.Request(url, headers={"User-Agent": "keben-downloader-updater"})
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            return resp.geturl()
+    except urllib.error.HTTPError as exc:
+        if exc.code not in (301, 302, 303, 307, 308):
+            return ""
+        return exc.headers.get("Location") or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def check_latest_release(repo):
     """查询 GitHub 最新 release，返回 (tag_name, exe下载地址, 更新说明)。
 
-    优先走官方 API：一次拿到标签、更新说明和资产直链地址；
-    匿名访问限额 60 次/小时，被限流或网络异常时退回网页 302 跳转，
-    再用 /releases/latest/download/<资产名> 固定别名下载。
-    两种方式都失败则抛异常，由调用方静默处理。
+    依次尝试三种方式，任一成功即可：
+    1. 官方 API —— 能拿到标签、更新说明和资产直链（匿名限额 60 次/小时）；
+    2. 下载地址的 302 跳转 —— 最快，且不受 API 限流影响；
+    3. releases/latest 网页跳转 —— 最后的兜底。
+    全部失败才抛异常，由调用方静默处理。
     """
     try:
         data = fetch_release_api(repo)
@@ -183,38 +220,24 @@ def check_latest_release(repo):
     except Exception:  # noqa: BLE001
         pass
 
-    tag = latest_tag_via_redirect(repo)
-    if tag:
-        url = (f"https://github.com/{repo}/releases/latest/download/"
-               f"{ASSET_NAME}?cb={int(time.time())}")
-        return tag, url, ""
-    raise RuntimeError("无法获取最新版本信息（API 与网页跳转均失败）")
+    for finder in (latest_tag_via_download, latest_tag_via_redirect):
+        tag = finder(repo)
+        if tag:
+            url = (f"https://github.com/{repo}/releases/latest/download/"
+                   f"{ASSET_NAME}?cb={int(time.time())}")
+            return tag, url, ""
+    raise RuntimeError("无法获取最新版本信息（API、下载跳转与网页跳转均失败）")
 
 
 def latest_tag_via_redirect(repo):
     """通过 /releases/latest 的 302 跳转解析最新 tag，不消耗 API 配额。
 
     必须带一个随机参数，否则 GitHub 的 CDN 会缓存跳转目标，
-    刚发布新版本时可能仍返回上一个版本号。
+    刚发布新版本时可能仍返回上一个版本号。国内网络访问该页面较慢，
+    因此超时给到 40 秒。
     """
     url = f"https://github.com/{repo}/releases/latest?cb={int(time.time())}"
-
-    class NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            return None
-
-    opener = urllib.request.build_opener(NoRedirect)
-    req = urllib.request.Request(url, headers={"User-Agent": "keben-downloader-updater"})
-    try:
-        with opener.open(req, timeout=20) as resp:
-            # 没有跳转通常意味着还没有任何 release
-            location = resp.geturl()
-    except urllib.error.HTTPError as exc:
-        if exc.code not in (301, 302, 303, 307, 308):
-            return ""
-        location = exc.headers.get("Location") or ""
-    except Exception:  # noqa: BLE001
-        return ""
+    location = _no_redirect_location(url, timeout=40)
     m = re.search(r"/releases/tag/([^/?#]+)", location or "")
     return m.group(1) if m else ""
 
@@ -524,10 +547,48 @@ def resolve_pdf_url(book_id):
     return title, urls
 
 
+HTTP_HINTS = {
+    400: "平台还没上传这本书的文件，只有书名",
+    403: "平台未开放该文件（无权限或文件不存在）",
+    404: "平台没有这个文件",
+}   # 状态码 -> 给用户看得懂的说明
+
+
+def describe_download_error(exc):
+    """把下载异常整理成便于阅读的说明：原因 + 候选地址统计 + 状态码含义。"""
+    text = str(exc)
+    if isinstance(exc, DownloadError) and exc.attempts:
+        summary = exc.summary()
+        if summary:
+            text += f"\n    候选地址：{summary}"
+        codes = sorted({s for _h, s in exc.attempts
+                        if isinstance(s, int) and s in HTTP_HINTS})
+        if codes:
+            text += "\n    " + "；".join(f"HTTP {c} = {HTTP_HINTS[c]}" for c in codes)
+    return text
+
+
+class DownloadError(RuntimeError):
+    """下载失败，并记录每个候选地址的失败情况（主机 + 状态码/异常）。"""
+
+    def __init__(self, message, attempts=None):
+        super().__init__(message)
+        self.attempts = attempts or []   # [(主机, 状态码或异常名), ...]
+
+    def summary(self):
+        """把各候选地址的失败状态汇总成“HTTP 400×3、HTTP 403×3”。"""
+        counts = {}
+        for _host, status in self.attempts:
+            label = f"HTTP {status}" if isinstance(status, int) else status
+            counts[label] = counts.get(label, 0) + 1
+        return "、".join(f"{k}×{v}" for k, v in counts.items()) if counts else ""
+
+
 def download_pdf(urls, dest, progress_cb, cancel_event):
-    """依次尝试候选地址下载，成功返回文件大小。"""
+    """依次尝试候选地址下载，成功返回文件大小；全部失败时带明细抛 DownloadError。"""
     last_error = None
     missing = 0
+    attempts = []
     for url in urls:
         if cancel_event.is_set():
             raise RuntimeError("已取消")
@@ -553,13 +614,18 @@ def download_pdf(urls, dest, progress_cb, cancel_event):
                 return done
         except Exception as exc:  # noqa: BLE001
             last_error = exc
-            # 400/403/404 表示该地址确实没有文件（平台未上传或已下架）
-            if isinstance(exc, urllib.error.HTTPError) and exc.code in (400, 403, 404):
-                missing += 1
+            if isinstance(exc, urllib.error.HTTPError):
+                status = exc.code
+                # 400/403/404 表示该地址确实没有文件（平台未上传或已下架）
+                if status in (400, 403, 404):
+                    missing += 1
+            else:
+                status = type(exc).__name__
+            attempts.append((urlsplit(url).netloc, status))
             Path(dest).unlink(missing_ok=True)
     if urls and missing == len(urls):
-        raise RuntimeError("平台未提供可下载文件（该资源可能尚未发布或已下架）")
-    raise RuntimeError(f"下载失败：{last_error}")
+        raise DownloadError("该资源暂时无法下载", attempts)
+    raise DownloadError(f"下载失败：{last_error}", attempts)
 
 
 def unique_path(directory, filename):
@@ -1278,6 +1344,7 @@ class App:
         def worker():
             done_files = []
             failed = []
+            reasons = {}
             try:
                 total = len(books)
                 for index, book in enumerate(books, 1):
@@ -1287,8 +1354,10 @@ class App:
                     try:
                         title, urls = resolve_pdf_url(book["id"])
                     except Exception as exc:  # noqa: BLE001
-                        failed.append(book["title"] or book["id"])
-                        self.events.put(("log", f"✗ {book['title'] or book['id']}：{exc}"))
+                        name = book["title"] or book["id"]
+                        failed.append(name)
+                        reasons[name] = describe_download_error(exc)
+                        self.events.put(("log", f"✗ {name}：{reasons[name]}"))
                         continue
 
                     filename = sanitize_filename(title) + ".pdf"
@@ -1304,8 +1373,9 @@ class App:
                         self.events.put(("log", f"✓ 已保存：{dest}"))
                     except Exception as exc:  # noqa: BLE001
                         failed.append(title)
-                        self.events.put(("log", f"✗ {title}：{exc}"))
-                self.events.put(("finished", done_files, len(books), failed))
+                        reasons[title] = describe_download_error(exc)
+                        self.events.put(("log", f"✗ {title}：{reasons[title]}"))
+                self.events.put(("finished", done_files, len(books), failed, reasons))
             finally:
                 self.downloading = False
 
@@ -1479,7 +1549,7 @@ class App:
                     self.status.configure(text="更新下载失败")
                     messagebox.showerror("更新失败", f"下载更新失败：{msg}")
                 elif kind == "finished":
-                    _, files, total, failed = event
+                    _, files, total, failed, reasons = event
                     self.download_btn.configure(state="normal")
                     self.download_all_btn.configure(state="normal")
                     self.cancel_btn.configure(state="disabled")
@@ -1494,10 +1564,14 @@ class App:
                         except OSError:
                             pass
                     if failed:
+                        lines = []
+                        for name in failed[:10]:
+                            reason = reasons.get(name, "")
+                            lines.append(f"· {name}" + (f"\n    {reason}" if reason else ""))
                         messagebox.showwarning(
-                            "部分失败",
-                            f"成功 {len(files)} 个，失败 {len(failed)} 个。\n\n失败列表：\n"
-                            + "\n".join(failed[:10]),
+                            "下载失败" if not files else "部分失败",
+                            f"成功 {len(files)} 个，失败 {len(failed)} 个。\n\n"
+                            + "\n".join(lines),
                         )
                     elif files:
                         messagebox.showinfo("完成", f"已成功下载 {len(files)} 个文件。")
